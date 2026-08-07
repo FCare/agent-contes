@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
@@ -17,7 +18,6 @@ import db
 import playlist
 import wiki_api
 from reference import build_wiki as build_wiki_stage
-from reference import classify
 from reference import pipeline as pipeline_stage
 from reference import scan as scan_stage
 
@@ -28,12 +28,39 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-VK_URL = os.environ["VK_URL"]
 MQTT_HOST = os.environ["MQTT_HOST"]
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
-SERVICE_USERNAME = os.environ["MQTT_SERVICE_USERNAME"]
-SERVICE_API_KEY = os.environ["MQTT_SERVICE_API_KEY"]
+# Authentik OAuth (client credentials) — remplace l'ancienne clé API statique
+# MQTT_SERVICE_API_KEY, rejetée par mosquitto-auth-authentik qui exige un vrai JWT
+# Authentik (voir _new_nexus_client ci-dessous, même pattern qu'agent-news/wiki-agent).
+AUTHENTIK_URL = os.environ.get("AUTHENTIK_URL", "https://sso.caronboulme.fr")
+AUTHENTIK_CLIENT_ID = os.environ["AUTHENTIK_CLIENT_ID"]
+AUTHENTIK_CLIENT_SECRET = os.environ["AUTHENTIK_CLIENT_SECRET"]
 CONTES_ROOT = Path(os.environ.get("CONTES_ROOT", "/contes"))
+
+
+async def _new_nexus_client() -> NexusClient:
+    """Obtient un token OAuth Client Credentials via Authentik et construit un
+    NexusClient authentifié — mosquitto-auth-authentik valide le mot de passe MQTT
+    comme un JWT Authentik, un token frais est donc nécessaire à chaque connexion."""
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.post(
+            f"{AUTHENTIK_URL}/application/o/token/",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": AUTHENTIK_CLIENT_ID,
+                "client_secret": AUTHENTIK_CLIENT_SECRET,
+            },
+        )
+        if resp.status_code != 200:
+            logger.error(f"Échec obtention token OAuth: {resp.status_code} {resp.text}")
+            raise RuntimeError("Cannot get OAuth token")
+        access_token = resp.json()["access_token"]
+
+    return await NexusClient.from_authentik_token(
+        AUTHENTIK_URL, MQTT_HOST, access_token,
+        AUTHENTIK_CLIENT_ID, AUTHENTIK_CLIENT_SECRET, MQTT_PORT,
+    )
 
 AGENT_NAME = "contes"
 _subscribed_sessions: set[str] = set()
@@ -172,93 +199,25 @@ async def debug_playlist(story_id: int, request: Request, at: float = 0):
 # MQTT agent
 # ---------------------------------------------------------------------------
 
+# Seule opération d'ÉCRITURE parmi les anciens handlers MQTT de contes-agent — tout le
+# reste (search_contes/list_stories/list_themes/story_details/get_playlist) est repris
+# par wiki-agent, qui consulte le wiki publié plutôt que la base interne (voir
+# agents/wiki-agent). save_bookmark reste ici car c'est une mutation d'état (position
+# de lecture utilisateur), impossible à satisfaire depuis un agent qui ne fait que lire
+# du contenu publié. Topic distinct de contes/request (repris par wiki-agent) pour
+# éviter toute ambiguïté de routage côté Joshua/Panoramix.
 _REQUEST_DESCRIPTION = (
-    "Catalogue de contes audio pour enfants — chercher une histoire ou un passage précis, "
-    "obtenir un résumé, démarrer la lecture, ou sauvegarder la position. Types : "
-    "search_contes → point d'entrée UNIQUE pour toute recherche (query obligatoire = tous "
-    "les mots pertinents : titre, thème/ambiance, auteur/narrateur ET/OU détail recherché "
-    "dans le contenu, ex: 'la recette de la potion dans George Bouillon', 'le moment où le "
-    "loup arrive') — pas besoin de distinguer avant d'appeler, renvoie à la fois histoires "
-    "candidates ET passages précis ; story_id optionnel pour restreindre à une histoire ; "
-    "min/max_duration_minutes optionnels. "
-    "list_stories → UNIQUEMENT pour parcourir sans thème ni critère précis ('la liste des "
-    "contes', PAS pour une demande avec un thème, utiliser search_contes dans ce cas) ; "
-    "page de 15 max triée par titre, range_start pour paginer (jamais range_end en même "
-    "temps, calculé automatiquement) ; min/max_duration_minutes, "
-    f"age_range ({', '.join(classify.AGE_RANGES)}), mood ({', '.join(classify.MOOD_TAGS)}) "
-    "optionnels. Si 'toutes les histoires' sans aucun critère, demande d'abord thème/âge/"
-    "ambiance/durée (voir list_themes) plutôt que d'appeler à l'aveugle. À l'oral, ne cite "
-    "par défaut que 3 à 5 exemples et le total, PAS toute la liste — SAUF demande EXPLICITE "
-    "de liste complète/entière, auquel cas énumérer vraiment tout (enchaîner range_start "
-    "croissant si 'truncated' jusqu'à couvrir 'total_stories'). "
-    "list_themes → classes thématiques du catalogue (aucun paramètre) — utile pour 'quels "
-    "thèmes as-tu ?' ou pour proposer des pistes avant une recherche par thème. "
-    "story_details → résumé complet et découpage par période (story_id). "
-    "get_playlist → à appeler une fois l'histoire choisie pour démarrer sa lecture "
-    "(story_id ; resume=true pour reprendre où on s'était arrêté ; ou start_at_seconds pour "
-    "un instant précis, ex: obtenu via search_contes). "
-    "save_bookmark → sauvegarder la position actuelle (story_id, position_seconds)."
+    "Sauvegarde la position de lecture courante dans un conte (reprendre plus tard où "
+    "on s'était arrêté). Pas pour chercher/lister/décrire une histoire — voir le wiki "
+    "des contes pour ça. Champs : story_id, position_seconds (les deux requis)."
 )
 
-_RESULT_DESCRIPTION = (
-    "IMPORTANT pour la réponse orale, quel que soit le type de requête : quand tu "
-    "présentes une histoire trouvée, cite TOUJOURS son titre exact tel qu'il apparaît "
-    "dans 'title' — ne le remplace jamais par une paraphrase du contenu ou du résumé "
-    "('une histoire avec un géant et une enfant' au lieu de 'Le BGG'). Le titre vient "
-    "TOUJOURS en premier ; tu peux ajouter une courte accroche après, mais jamais à sa "
-    "place. "
-    "Résultat de la requête contes. search_contes → deux champs : 'stories' (histoires "
-    "candidates) et 'moments' (passages précis, dans l'histoire ou dans tout le "
-    "catalogue), triés par pertinence décroissante — regarder les DEUX, la réponse à "
-    "une question de détail (ex: une recette, un événement précis) est presque toujours "
-    "dans 'moments', pas dans le résumé général d'une entrée de 'stories'. Chaque "
-    "résultat a un 'match_type' : 'author' (nom d'auteur/narrateur reconnu dans la "
-    "requête), 'semantic' (similarité de sens), 'keyword' (mot littéral de la requête) "
-    "ou 'theme' (proche d'une classe thématique du catalogue) — les quatre sont "
-    "valides, aucun n'est de moindre qualité. Si les deux champs sont vides, alors "
-    "seulement il n'y a aucune correspondance. "
-    "'narrator'=qui LIT l'histoire (null si inconnu, ne pas deviner), "
-    "'literary_author'=qui l'a ÉCRITE, 'voices'=TOUTES les voix distinctes détectées "
-    "(narrateur ET personnages, null si aucune) — à utiliser pour toute question sur "
-    "'les voix'/'qui raconte' même sans appeler story_details séparément. "
-    "list_stories → 'stories' (au plus 15, titre/narrator/literary_author/durée), "
-    "'total_stories' (nombre réel total pour les critères donnés), 'range_start'/"
-    "'range_end' (bornes effectivement renvoyées), 'truncated' (true s'il reste des "
-    "histoires au-delà de 'range_end') — par défaut ne pas toutes les citer à l'oral, "
-    "en nommer 3 à 5 en exemple et proposer de préciser un critère (search_contes) ou "
-    "de demander la page suivante ; SAUF si l'utilisateur a explicitement demandé la "
-    "liste complète, auquel cas toutes les citer (en enchaînant les pages si "
-    "'truncated' est true, voir ci-dessus). "
-    "list_themes → 'themes' (label + description de chaque classe thématique du "
-    "catalogue) — s'en servir pour suggérer des pistes concrètes à l'utilisateur. "
-    "story_details → narrator/literary_author (voir distinction ci-dessus), résumé, "
-    "durée, découpage par période, ET 'voices' (liste de {name, confidence}) — TOUTES "
-    "les voix distinctes détectées dans l'enregistrement (narrateur ET personnages, "
-    "un enregistrement a souvent plusieurs interprètes), à utiliser pour toute question "
-    "sur 'les voix'/'qui raconte'/'les différents narrateurs' plutôt que le seul champ "
-    "narrator qui n'en retient qu'un ; liste possiblement vide (clustering jamais "
-    "exécuté ou rien trouvé avec confiance suffisante), ne pas la confondre avec "
-    "'un seul narrateur confirmé'. "
-    "get_playlist → tracks (liste ordonnée d'URLs de pistes à streamer en HTTP), "
-    "start_index (index de la piste de départ dans 'tracks'), start_offset_seconds "
-    "(temps de départ dans cette piste) — à transmettre tel quel au lecteur audio local. "
-    "save_bookmark → {ok: true}."
-)
+_RESULT_DESCRIPTION = "{ok: true} si la position a bien été sauvegardée."
 
 _REQUEST_FORMAT = {
-    "type": "search_contes | list_stories | list_themes | story_details | get_playlist | save_bookmark",
-    "query": "(search_contes) tous les mots pertinents : titre, thème, auteur/narrateur, et/ou détail recherché",
-    "story_id": "(search_contes, optionnel, restreint la recherche de passages à cette histoire ; "
-                "story_details/get_playlist/save_bookmark requis)",
-    "min_duration_minutes": "(search_contes ou list_stories, optionnel)",
-    "max_duration_minutes": "(search_contes ou list_stories, optionnel)",
-    "age_range": f"(list_stories, optionnel) un parmi : {', '.join(classify.AGE_RANGES)}",
-    "mood": f"(list_stories, optionnel) un parmi : {', '.join(classify.MOOD_TAGS)}",
-    "range_start": "(list_stories, optionnel, défaut 1) première histoire de la page (triée par titre)",
-    "range_end": "(list_stories, optionnel, défaut = range_start + 14) dernière histoire de la page, page limitée à 15",
-    "resume": "(get_playlist, optionnel) reprendre à la dernière position",
-    "start_at_seconds": "(get_playlist, optionnel) temps de départ explicite",
-    "position_seconds": "(save_bookmark, requis)",
+    "type": "save_bookmark",
+    "story_id": "requis",
+    "position_seconds": "requis",
 }
 
 
@@ -267,11 +226,11 @@ async def on_user_connected(topic: str, payload) -> None:
         return
 
     username = payload.get("username")
-    password = payload.get("password")
+    authenticated = payload.get("authenticated")
     session_id = payload.get("session_id")
     private_topics = payload.get("private_topics", [])
 
-    if not username or not password or not session_id:
+    if not username or not authenticated or not session_id:
         return
 
     agent_topics_topic = None
@@ -285,13 +244,19 @@ async def on_user_connected(topic: str, payload) -> None:
         logger.warning(f"[{username}] agent_topics introuvable, skip")
         return
 
-    request_topic = f"users/{username}/{session_id}/contes/request"
-    result_topic = f"users/{username}/{session_id}/contes/result"
+    # Topic distinct de contes/request (repris par wiki-agent, voir plus haut) — et
+    # "agent" distinct de AGENT_NAME dans le manifeste, par prudence : deux process
+    # publiant chacun une entrée "agent": "contes" sur le même agent_topics_topic
+    # pourraient se marcher dessus selon la logique de fusion côté Joshua/Panoramix,
+    # jamais vérifiée précisément. Le chemin de topic (déjà distinct) suffit de toute
+    # façon à router correctement, ce préfixe n'est qu'une sécurité supplémentaire.
+    request_topic = f"users/{username}/{session_id}/contes/bookmark"
+    result_topic = f"users/{username}/{session_id}/contes/bookmark_result"
 
-    nexus = NexusClient.from_api_key(VK_URL, MQTT_HOST, SERVICE_USERNAME, SERVICE_API_KEY, MQTT_PORT)
+    nexus = await _new_nexus_client()
 
     await nexus.publish(agent_topics_topic, [{
-        "agent": AGENT_NAME,
+        "agent": "contes-bookmark",
         "topics": [
             {
                 "topic": request_topic,
@@ -304,51 +269,87 @@ async def on_user_connected(topic: str, payload) -> None:
                 "topic": result_topic,
                 "description": _RESULT_DESCRIPTION,
                 "access": "read",
-                "format": {"results": "[...]", "tracks": "[...]"},
+                "format": {"ok": "bool"},
             },
         ],
     }])
-    logger.info(f"[{username}/{session_id}] Topics contes déclarés")
+    logger.info(f"[{username}/{session_id}] Topic contes/bookmark déclaré")
 
     if session_id in _subscribed_sessions:
         return
     _subscribed_sessions.add(session_id)
 
-    async def on_contes_request(t: str, p) -> None:
+    async def on_bookmark_request(t: str, p) -> None:
         if not isinstance(p, dict):
-            logger.warning(f"[{username}] Requête contes ignorée: payload non-dict: {p!r}")
+            logger.warning(f"[{username}] Requête bookmark ignorée: payload non-dict: {p!r}")
             await nexus.publish(result_topic, {"error": "invalid request payload: expected a JSON object"})
             return
         reply_to = p.get("reply_to", result_topic)
         try:
-            req_type = p.get("type", "")
-            if not isinstance(req_type, str):
-                req_type = str(req_type)
-            req_type = req_type.strip()
-            logger.info(f"[{username}] Requête contes: {p}")
-            result = await contes_tools.dispatch(req_type, p)
+            logger.info(f"[{username}] Requête bookmark: {p}")
+            result = await contes_tools.dispatch("save_bookmark", p)
             await nexus.publish(reply_to, result)
-            logger.info(f"[{username}] Réponse contes publiée sur {reply_to}")
+            logger.info(f"[{username}] Réponse bookmark publiée sur {reply_to}")
         except Exception as e:
             # nexus_client._on_message dispatche les callbacks coroutine via
             # asyncio.run_coroutine_threadsafe sans jamais attendre/vérifier le résultat :
             # toute exception non catchée ici serait silencieusement avalée, laissant
             # l'appelant (LLM côté panoramix/joshua) bloqué indéfiniment sur reply_to.
-            logger.error(f"[{username}] on_contes_request a échoué: {e}")
+            logger.error(f"[{username}] on_bookmark_request a échoué: {e}")
             await nexus.publish(reply_to, {"error": f"internal error: {e}"})
 
-    nexus.subscribe(request_topic, on_contes_request)
+    nexus.subscribe(request_topic, on_bookmark_request)
     nexus.start_listening()
     logger.info(f"[{username}/{session_id}] Abonné à {request_topic}")
+
+
+# Description exposée sur common/wiki_registry/contes (retain=True) pour que wiki-agent sache
+# quoi/où chercher — voir agents/wiki-agent. contes-agent ne répond plus lui-même aux
+# requêtes de recherche/consultation MQTT de Joshua/Panoramix (uniquement construire/
+# maintenir le wiki + sauvegarder les positions de lecture, voir contes/bookmark
+# ci-dessus) ; wiki-agent est désormais le point de contact pour tout le reste, en
+# consultant ce wiki publié plutôt que la base de données interne.
+WIKI_REGISTRY_DESCRIPTION = (
+    "Histoires et contes audio pour enfants : résumés, personnages, voix, thèmes, "
+    "âges recommandés, liens d'écoute."
+)
+
+# Décrit comment explorer le wiki par simple fetch d'URL (JSON), sans recherche
+# sémantique — même mécanisme que agent-news (voir main.py::WIKI_REGISTRY_STRUCTURE
+# là-bas). Générique par construction, ne mentionne aucun champ ni nom de fichier
+# spécifique à "contes" dans le code de wiki-agent, qui suit juste les URLs fournies.
+WIKI_REGISTRY_STRUCTURE = (
+    "Pour explorer le wiki sans recherche sémantique : {base_url}/wiki/index.json "
+    "liste les sections disponibles, chacune avec sa propre description et son "
+    "propre index JSON (champ 'index') listant ses entrées ; chaque entrée a un "
+    "champ 'page' (URL à lire pour son contenu). Récupère n'importe laquelle de "
+    "ces URLs (JSON ou page) avec le même outil de lecture de page."
+)
 
 
 async def main() -> None:
     await db.init_db()
     asyncio.create_task(_daily_catalog_sync_loop())
 
-    nexus = NexusClient.from_api_key(VK_URL, MQTT_HOST, SERVICE_USERNAME, SERVICE_API_KEY, MQTT_PORT)
+    nexus = await _new_nexus_client()
     nexus.subscribe("common/user_connected", on_user_connected)
     nexus.start_listening()
+
+    # Adresse interne du réseau Docker "ansible" (pas le domaine public
+    # contes.caronboulme.fr) : ce dernier passe par Traefik + middleware
+    # vk-hybrid, qui rejette (401) les appels d'un service interne sans cookie/
+    # API key VK — inutile ici, wiki-agent et contes-agent sont sur le même
+    # réseau de confiance.
+    contes_base_url = "http://contes-agent:8000"
+    await nexus.publish(f"common/wiki_registry/{AGENT_NAME}", {
+        "agent": AGENT_NAME,
+        "base_url": contes_base_url,
+        "search_path": "/api/wiki/search",
+        "description": WIKI_REGISTRY_DESCRIPTION,
+        "structure": WIKI_REGISTRY_STRUCTURE.format(base_url=contes_base_url),
+    }, retain=True)
+    logger.info(f"Enregistrement common/wiki_registry/{AGENT_NAME} publié (retain)")
+
     logger.info("Agent contes démarré")
 
     config = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="warning")

@@ -544,6 +544,11 @@ async def _write(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+async def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 async def run() -> dict:
     if WIKI_SRC_DIR.exists():
         shutil.rmtree(WIKI_SRC_DIR)
@@ -629,6 +634,7 @@ async def run() -> dict:
     # qu'alphabétique — retombe naturellement sur l'alphabétique pour les recueils
     # jamais scindés (tous à égalité sur la clé primaire, départagés par le titre).
     recueil_items = []
+    recueil_items_json = []
     for key, members in sorted(recueil_groups.items(), key=lambda kv: recueil_names[kv[0]][0]):
         if not members:
             continue
@@ -660,6 +666,7 @@ async def run() -> dict:
             _render_recueil_page(label, ordered_members, m3u_link),
         )
         recueil_items.append((label, f"{rslug}.md", f"{len(members)} histoire(s)"))
+        recueil_items_json.append({"label": label, "page": f"/wiki/recueils/{rslug}/", "n_stories": len(members)})
     await _write(
         WIKI_SRC_DIR / "recueils" / "index.md",
         _render_list_page(
@@ -683,6 +690,7 @@ async def run() -> dict:
 
     # Thèmes
     theme_items = []
+    theme_items_json = []
     for tc in theme_classes:
         members = [s for s in stories if tc["id"] in {t["id"] for t in themes_bulk.get(s["id"], [])}]
         if not members:
@@ -697,6 +705,7 @@ async def run() -> dict:
             _render_list_page(tc["label"], tc["description"], story_items),
         )
         theme_items.append((tc["label"], f"{tslug}.md", f"{len(members)} histoire(s)"))
+        theme_items_json.append({"label": tc["label"], "page": f"/wiki/themes/{tslug}/", "n_stories": len(members)})
     await _write(
         WIKI_SRC_DIR / "themes" / "index.md",
         _render_list_page("Thèmes", "", theme_items),
@@ -705,6 +714,7 @@ async def run() -> dict:
     # Toutes les voix (narrateur ou personnage secondaire)
     voix_index_resolved = _merge_name_variants(voix_index)
     voix_items = []
+    voix_items_json = []
     for name, members in sorted(voix_index_resolved.items(), key=lambda kv: db.normalize_text(kv[0])):
         vslug = _slugify(name)
         story_items = [
@@ -716,6 +726,7 @@ async def run() -> dict:
             _render_list_page(name, f"{len(members)} histoire(s) où {name} se fait entendre.", story_items),
         )
         voix_items.append((name, f"{vslug}.md", f"{len(members)} histoire(s)"))
+        voix_items_json.append({"label": name, "page": f"/wiki/voix/{vslug}/", "n_stories": len(members)})
     await _write(
         WIKI_SRC_DIR / "voix" / "index.md",
         _render_list_page(
@@ -730,6 +741,7 @@ async def run() -> dict:
     # Personnages de fiction (distincts des voix/interprètes ci-dessus)
     personnages_index_resolved = _merge_name_variants(personnages_index)
     personnage_items = []
+    personnage_items_json = []
     for name, members in sorted(personnages_index_resolved.items(), key=lambda kv: db.normalize_text(kv[0])):
         pslug = _slugify(name)
         story_items = [
@@ -741,6 +753,7 @@ async def run() -> dict:
             _render_list_page(name, f"{len(members)} histoire(s) où apparaît {name}.", story_items),
         )
         personnage_items.append((name, f"{pslug}.md", f"{len(members)} histoire(s)"))
+        personnage_items_json.append({"label": name, "page": f"/wiki/personnages/{pslug}/", "n_stories": len(members)})
     await _write(
         WIKI_SRC_DIR / "personnages" / "index.md",
         _render_list_page(
@@ -754,6 +767,7 @@ async def run() -> dict:
 
     # Âges (vocabulaire fixe)
     age_items = []
+    age_items_json = []
     for age, members in sorted(age_index.items()):
         story_items = [
             (m["title"], f"../histoires/{_story_slug(m['title'], m['id'])}.md", "")
@@ -764,10 +778,12 @@ async def run() -> dict:
             _render_list_page(age, f"{len(members)} histoire(s).", story_items),
         )
         age_items.append((age, f"{age}.md", f"{len(members)} histoire(s)"))
+        age_items_json.append({"label": age, "page": f"/wiki/ages/{age}/", "n_stories": len(members)})
     await _write(WIKI_SRC_DIR / "ages" / "index.md", _render_list_page("Tranches d'âge", "", age_items))
 
     # Ambiances (vocabulaire fixe)
     mood_items = []
+    mood_items_json = []
     for mood, members in sorted(mood_index.items()):
         story_items = [
             (m["title"], f"../histoires/{_story_slug(m['title'], m['id'])}.md", "")
@@ -778,10 +794,12 @@ async def run() -> dict:
             _render_list_page(mood, f"{len(members)} histoire(s).", story_items),
         )
         mood_items.append((mood, f"{mood}.md", f"{len(members)} histoire(s)"))
+        mood_items_json.append({"label": mood, "page": f"/wiki/ambiances/{mood}/", "n_stories": len(members)})
     await _write(WIKI_SRC_DIR / "ambiances" / "index.md", _render_list_page("Ambiances", "", mood_items))
 
     # Durées (paliers fixes, ordre chronologique — pas alphabétique, voir _DURATION_BUCKETS)
     duration_items = []
+    duration_items_json = []
     for _threshold, dslug, dlabel in _DURATION_BUCKETS:
         members = duration_index.get(dslug, [])
         if not members:
@@ -795,6 +813,7 @@ async def run() -> dict:
             _render_list_page(dlabel, f"{len(members)} histoire(s).", story_items),
         )
         duration_items.append((dlabel, f"{dslug}.md", f"{len(members)} histoire(s)"))
+        duration_items_json.append({"label": dlabel, "page": f"/wiki/durees/{dslug}/", "n_stories": len(members)})
     await _write(WIKI_SRC_DIR / "durees" / "index.md", _render_list_page("Durées", "", duration_items))
 
     # Accueil
@@ -811,6 +830,65 @@ async def run() -> dict:
         shutil.rmtree(WIKI_SITE_DIR)
     cfg = load_config(str(MKDOCS_CONFIG), docs_dir=str(WIKI_SRC_DIR), site_dir=str(WIKI_SITE_DIR))
     mkdocs_build(cfg)
+
+    # Structure JSON du wiki (écrite APRÈS mkdocs_build, qui recrée WIKI_SITE_DIR à
+    # neuf) — même principe que agent-news/wiki_build.py::run, permet à un agent
+    # externe (wiki-agent) d'explorer ce wiki par simple fetch d'URL, sans rien
+    # connaître à l'avance de sa structure (recueils/thèmes/âges/ambiances/durées/
+    # voix/personnages). "histoires" (le catalogue complet, une entrée par histoire)
+    # n'a volontairement pas d'index JSON : bien trop nombreuses pour être listées
+    # d'un coup, elles restent découvrables uniquement via search_wiki
+    # (/api/wiki/search) — même choix que les fiches sujet côté agent-news.
+    await _write_json(WIKI_SITE_DIR / "recueils" / "index.json", {"items": recueil_items_json})
+    await _write_json(WIKI_SITE_DIR / "themes" / "index.json", {"items": theme_items_json})
+    await _write_json(WIKI_SITE_DIR / "voix" / "index.json", {"items": voix_items_json})
+    await _write_json(WIKI_SITE_DIR / "personnages" / "index.json", {"items": personnage_items_json})
+    await _write_json(WIKI_SITE_DIR / "ages" / "index.json", {"items": age_items_json})
+    await _write_json(WIKI_SITE_DIR / "ambiances" / "index.json", {"items": mood_items_json})
+    await _write_json(WIKI_SITE_DIR / "durees" / "index.json", {"items": duration_items_json})
+    await _write_json(WIKI_SITE_DIR / "index.json", {
+        "description": (
+            "Histoires et contes audio pour enfants : résumés, personnages, voix, "
+            "thèmes, âges recommandés, liens d'écoute."
+        ),
+        "sections": [
+            {
+                "label": "Par recueil",
+                "index": "/wiki/recueils/index.json",
+                "description": "'page' mène à la liste ordonnée des histoires de ce recueil, avec playlist.",
+            },
+            {
+                "label": "Par thème",
+                "index": "/wiki/themes/index.json",
+                "description": "'page' mène à la liste des histoires de ce thème.",
+            },
+            {
+                "label": "Par tranche d'âge",
+                "index": "/wiki/ages/index.json",
+                "description": "'page' mène à la liste des histoires recommandées pour cet âge.",
+            },
+            {
+                "label": "Par ambiance",
+                "index": "/wiki/ambiances/index.json",
+                "description": "'page' mène à la liste des histoires de cette ambiance (ex: apaisant, drôle, aventure...).",
+            },
+            {
+                "label": "Par durée",
+                "index": "/wiki/durees/index.json",
+                "description": "'page' mène à la liste des histoires de ce palier de durée.",
+            },
+            {
+                "label": "Par voix",
+                "index": "/wiki/voix/index.json",
+                "description": "'page' mène à la liste des histoires où cette personne se fait entendre (narrateur ou personnage secondaire).",
+            },
+            {
+                "label": "Par personnage",
+                "index": "/wiki/personnages/index.json",
+                "description": "'page' mène à la liste des histoires où apparaît ce personnage de fiction.",
+            },
+        ],
+    })
 
     result = {
         "stories": len(stories),
