@@ -334,6 +334,9 @@ async def main() -> None:
     nexus = await _new_nexus_client()
     nexus.subscribe("common/user_connected", on_user_connected)
     nexus.start_listening()
+    # Interface HTTP directe pour le backend full duplex (sans Nexus), voir direct_http.py
+    import direct_http
+    asyncio.create_task(direct_http.serve(__import__("sys").modules[__name__], "_new_nexus_client", on_user_connected))
 
     # Adresse interne du réseau Docker "ansible" (pas le domaine public
     # contes.caronboulme.fr) : ce dernier passe par Traefik + middleware
