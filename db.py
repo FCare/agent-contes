@@ -320,6 +320,18 @@ async def find_story_id_by_title(title_query: str) -> int | None:
     return match[2] if match else None
 
 
+async def ready_story_ids(story_ids: list[int]) -> set[int]:
+    """Parmi ces histoires, celles dont le statut est 'ready' (jouables)."""
+    if not story_ids:
+        return set()
+    marks = ",".join("?" * len(story_ids))
+    async with aiosqlite.connect(DB_PATH) as conn:
+        async with conn.execute(
+            f"SELECT id FROM stories WHERE status = 'ready' AND id IN ({marks})", list(story_ids)
+        ) as cur:
+            return {row[0] for row in await cur.fetchall()}
+
+
 async def get_story(story_id: int) -> dict | None:
     async with aiosqlite.connect(DB_PATH) as conn:
         conn.row_factory = aiosqlite.Row

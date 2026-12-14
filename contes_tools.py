@@ -25,6 +25,7 @@ BOOKMARK_FINISH_THRESHOLD_SECONDS = float(os.environ.get("BOOKMARK_FINISH_THRESH
 # domine pas par défaut (voir _search_stories/_search_moments : jamais utilisé pour
 # remplacer une entrée déjà trouvée par une autre voie, quelle qu'elle soit).
 KEYWORD_MATCH_SCORE = 0.55
+SEMANTIC_OVERFETCH = 3          # voir _search_stories : de quoi garder top_k histoires ready
 AUTHOR_MATCH_SCORE = 1.0
 
 # Sous ce seuil de similarité, la classe thématique la plus proche n'est plus
@@ -63,7 +64,9 @@ async def _search_stories(query: str, top_k: int, min_minutes, max_minutes) -> l
 
     semantic = chroma_store.search_stories(
         query,
-        n_results=top_k,
+        # Chroma garde les histoires devenues missing/excluded (docs/known-issues.md §2) : on en demande plus,
+        # elles sont écartées plus bas (seules les « ready » sont renvoyées).
+        n_results=top_k * SEMANTIC_OVERFETCH,
         min_duration_seconds=min_minutes * 60 if min_minutes else None,
         max_duration_seconds=max_minutes * 60 if max_minutes else None,
     )
@@ -131,6 +134,13 @@ async def _search_stories(query: str, top_k: int, min_minutes, max_minutes) -> l
                 "score": cls["score"],
                 "match_type": "theme",
             }
+
+    # Seules les histoires jouables (status = 'ready') : la voie sémantique (Chroma) et celle des classes
+    # thématiques ne filtrent pas le statut, et ramenaient des histoires dont les dossiers ont quitté la
+    # bibliothèque (14 déc. 2026 : « Ti train longtemps », 404 au streaming). Rien n'est supprimé : si le
+    # dossier revient, mark_missing la repasse en ready et elle ressort.
+    ready = await db.ready_story_ids(list(by_story))
+    by_story = {sid: r for sid, r in by_story.items() if sid in ready}
 
     results = sorted(by_story.values(), key=lambda r: r["score"], reverse=True)[:top_k]
 
