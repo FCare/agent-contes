@@ -221,17 +221,19 @@ _REQUEST_FORMAT = {
 }
 
 
-# Lecture d'un conte (backend full duplex, outil contes_ecouter) : les liens d'écoute d'un
-# conte en données (pas dans un texte rédigé par wiki-agent, où le lien n'apparaissait
-# que par hasard). La recherche est celle du catalogue (_search_stories : auteur,
-# sémantique, lexical, thème) ; le meilleur conte est lancé tout de suite sur l'appareil
-# par le champ « a_lancer » (comme maestro_jouer), les autres sont donnés pour corriger.
+# Lecture d'un conte (backend full duplex, outil contes_ecouter) : le conte en données
+# (pas dans un texte rédigé par wiki-agent, où le lien d'écoute n'apparaissait que par
+# hasard). La recherche est celle du catalogue (_search_stories : auteur, sémantique,
+# lexical, thème) ; le meilleur conte est lancé tout de suite sur l'appareil par le champ
+# « a_lancer » (comme maestro_jouer), les autres sont donnés pour corriger. Le conte est
+# désigné par son id (story_id), comme un morceau par son track_id : le frontend lit ses
+# pistes sur /playlist/{id} (recopier 17 liens, le LLM les tronquait).
 _ECOUTER_DESCRIPTION = (
     "Fait écouter un conte : le cherche dans la bibliothèque de contes par son titre "
-    "(ou son sujet) et le lance sur l'appareil de l'utilisateur. Renvoie le conte lancé "
-    "et d'autres candidats, chacun avec ses pistes (liens d'écoute) : si le conte lancé "
-    "n'est pas le bon, lance le bon candidat avec jouer_conte et ses pistes recopiées "
-    "telles quelles. Champ : titre (requis)."
+    "(ou son sujet) et le lance aussitôt sur l'appareil de l'utilisateur (champ "
+    "lancement du résultat : n'appelle pas jouer_conte pour ce conte-là, il joue déjà). "
+    "Renvoie aussi d'autres candidats avec leur id : si le conte lancé n'est pas celui "
+    "demandé, lance le bon avec jouer_conte et son id. Champ : titre (requis)."
 )
 _ECOUTER_FORMAT = {"titre": "requis"}
 ECOUTER_CANDIDATS = 3
@@ -248,18 +250,13 @@ async def ecouter_conte(args: dict) -> dict:
         tracks = await db.get_tracks_for_story(r["story_id"]) if story else []
         if not tracks:
             continue
-        multi = len(tracks) > 1
         contes.append({
+            "id": story["id"],
             "titre": story["title"],
             "narrateur": r.get("narrator"),
             "auteur": r.get("literary_author"),
             "duree_min": round((story.get("total_duration_seconds") or 0) / 60) or None,
-            # Mêmes liens que les pages du wiki (build_wiki._track_stream_url, résolus par
-            # /stream/{slug}), mais en chemin : le frontend les rejoue sous sa propre origine
-            # (/conte/<slug>), et le backend ne remplace pas un chemin par un id court
-            # (brain_tools._alleger ne le fait que pour http(s)://).
-            "pistes": [build_wiki_stage._track_stream_url(story["title"], story["id"], t["order_index"], multi)
-                       [len(build_wiki_stage.WIKI_PUBLIC_BASE_URL):] for t in tracks],
+            "pistes": len(tracks),
         })
     if not contes:
         return {"statut": "introuvable", "titre_demande": titre}
@@ -268,8 +265,7 @@ async def ecouter_conte(args: dict) -> dict:
         "statut": "trouve",
         "conte": best,
         "autres_candidats": contes[1:],
-        "a_lancer": {"outil": "jouer_conte",
-                     "arguments": {"titre": best["titre"], "url": best["pistes"][0], "pistes": best["pistes"]}},
+        "a_lancer": {"outil": "jouer_conte", "arguments": {"conte": best["id"], "titre": best["titre"]}},
     }
 
 
@@ -339,7 +335,7 @@ async def on_user_connected(topic: str, payload) -> None:
             },
             {
                 "topic": ecouter_result_topic,
-                "description": "Le conte lancé (titre, pistes), d'autres candidats, ou statut introuvable.",
+                "description": "Le conte lancé (id, titre), d'autres candidats, ou statut introuvable.",
                 "access": "read",
                 "format": {"statut": "str"},
             },
