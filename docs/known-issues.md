@@ -46,10 +46,12 @@ apparaître dans les résultats de recherche** et, si l'utilisateur demande à
 l'écouter, échouer au moment du streaming (fichier introuvable) plutôt qu'à
 la recherche.
 
-**Contourné le 14 déc. 2026** : `_search_stories` ne garde que les histoires
-`status = 'ready'` (`db.ready_story_ids`), toutes voies confondues (auteur,
-sémantique, lexicale, classes thématiques), et demande `SEMANTIC_OVERFETCH`
-fois plus de résultats à Chroma pour en garder assez. Constaté ce jour-là :
+**Contourné le 14 déc. 2026** : la recherche sémantique ne cherche plus que
+les histoires `status = 'ready'` : `chroma_store.search_stories` et
+`search_moments` prennent `story_ids` (filtre `story_id $in` dans la requête
+Chroma), passé par `contes_tools` et `wiki_api` (`db.all_ready_story_ids`).
+`_search_stories` filtre en plus son résultat final sur `ready`
+(`db.ready_story_ids`), pour les voies auteur et classes thématiques. Constaté ce jour-là :
 225 histoires `missing` (dossiers déplacés le 21 juillet 2026 dans
 `Contines et Fables`, hors de `CONTES_ROOT`, laissés de côté à la demande de
 François) ; « Ti train longtemps » sortait encore et échouait au streaming.

@@ -25,8 +25,9 @@ async def search(q: str = "", limit: int = DEFAULT_LIMIT) -> dict:
     if not query:
         return {"stories": [], "moments": []}
 
-    semantic_stories = chroma_store.search_stories(query, n_results=limit)
-    semantic_moments = chroma_store.search_moments(query, n_results=limit)
+    ready = await db.all_ready_story_ids()          # rien d'autre n'est cherché (docs/known-issues.md §2)
+    semantic_stories = chroma_store.search_stories(query, n_results=limit, story_ids=ready)
+    semantic_moments = chroma_store.search_moments(query, n_results=limit, story_ids=ready)
 
     story_ids = {r["metadata"]["story_id"] for r in semantic_stories} | {
         r["metadata"]["story_id"] for r in semantic_moments

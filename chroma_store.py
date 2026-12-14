@@ -199,9 +199,19 @@ def _format_results(results: dict) -> list[dict]:
     return out
 
 
+def _only(where: dict, story_ids: list[int] | None) -> dict:
+    """Restreint la recherche à ces histoires (les « ready ») : les documents des histoires devenues
+    missing/excluded restent dans Chroma (rien n'est supprimé, voir docs/known-issues.md §2) mais ne sont
+    plus cherchés."""
+    if story_ids is None:
+        return where
+    return {"$and": [where, {"story_id": {"$in": list(story_ids)}}]}
+
+
 def search_stories(query: str, n_results: int = 5,
                     min_duration_seconds: float | None = None,
-                    max_duration_seconds: float | None = None) -> list[dict]:
+                    max_duration_seconds: float | None = None,
+                    story_ids: list[int] | None = None) -> list[dict]:
     """Searches both the summary embedding and the separate keywords embedding per
     story, then dedupes to the best-scoring document per story_id — a story can
     otherwise appear twice (once per kind) and crowd out other results."""
@@ -218,6 +228,9 @@ def search_stories(query: str, n_results: int = 5,
             duration_clauses.append({"duration_int": {"$lte": int(max_duration_seconds)}})
         if duration_clauses:
             where = {"$and": [where, *duration_clauses]}
+        if story_ids is not None and not story_ids:
+            return []
+        where = _only(where, story_ids)
         fetch_n = min(count, n_results * 3)
         results = col.query(query_texts=[query], n_results=fetch_n, where=where)
         formatted = _format_results(results)
@@ -234,7 +247,8 @@ def search_stories(query: str, n_results: int = 5,
         return []
 
 
-def search_moments(query: str, story_id: int | None = None, n_results: int = 5) -> list[dict]:
+def search_moments(query: str, story_id: int | None = None, n_results: int = 5,
+                   story_ids: list[int] | None = None) -> list[dict]:
     """Interroge à la fois les périodes (~3 min, plus de contexte thématique) et les
     segments individuels (une phrase, précision maximale — voir upsert_segments) :
     laisse le score de similarité départager naturellement selon la requête, plutôt
@@ -247,6 +261,9 @@ def search_moments(query: str, story_id: int | None = None, n_results: int = 5) 
         where: dict = {"kind": {"$in": ["period_summary", "period_transcript", "segment_transcript"]}}
         if story_id is not None:
             where = {"$and": [where, {"story_id": story_id}]}
+        if story_ids is not None and not story_ids:
+            return []
+        where = _only(where, story_ids)
         results = col.query(query_texts=[query], n_results=min(n_results, count), where=where)
         return _format_results(results)
     except Exception as e:
