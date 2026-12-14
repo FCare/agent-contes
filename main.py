@@ -221,6 +221,58 @@ _REQUEST_FORMAT = {
 }
 
 
+# Lecture d'un conte (backend full duplex, outil contes_ecouter) : les liens d'écoute d'un
+# conte en données (pas dans un texte rédigé par wiki-agent, où le lien n'apparaissait
+# que par hasard). La recherche est celle du catalogue (_search_stories : auteur,
+# sémantique, lexical, thème) ; le meilleur conte est lancé tout de suite sur l'appareil
+# par le champ « a_lancer » (comme maestro_jouer), les autres sont donnés pour corriger.
+_ECOUTER_DESCRIPTION = (
+    "Fait écouter un conte : le cherche dans la bibliothèque de contes par son titre "
+    "(ou son sujet) et le lance sur l'appareil de l'utilisateur. Renvoie le conte lancé "
+    "et d'autres candidats, chacun avec ses pistes (liens d'écoute) : si le conte lancé "
+    "n'est pas le bon, lance le bon candidat avec jouer_conte et ses pistes recopiées "
+    "telles quelles. Champ : titre (requis)."
+)
+_ECOUTER_FORMAT = {"titre": "requis"}
+ECOUTER_CANDIDATS = 3
+
+
+async def ecouter_conte(args: dict) -> dict:
+    titre = str(args.get("titre") or args.get("query") or "").strip()
+    if not titre:
+        return {"erreur": "titre requis"}
+    found = await contes_tools._search_stories(titre, ECOUTER_CANDIDATS, None, None)
+    contes = []
+    for r in found:
+        story = await db.get_story(r["story_id"])
+        tracks = await db.get_tracks_for_story(r["story_id"]) if story else []
+        if not tracks:
+            continue
+        multi = len(tracks) > 1
+        contes.append({
+            "titre": story["title"],
+            "narrateur": r.get("narrator"),
+            "auteur": r.get("literary_author"),
+            "duree_min": round((story.get("total_duration_seconds") or 0) / 60) or None,
+            # Mêmes liens que les pages du wiki (build_wiki._track_stream_url, résolus par
+            # /stream/{slug}), mais en chemin : le frontend les rejoue sous sa propre origine
+            # (/conte/<slug>), et le backend ne remplace pas un chemin par un id court
+            # (brain_tools._alleger ne le fait que pour http(s)://).
+            "pistes": [build_wiki_stage._track_stream_url(story["title"], story["id"], t["order_index"], multi)
+                       [len(build_wiki_stage.WIKI_PUBLIC_BASE_URL):] for t in tracks],
+        })
+    if not contes:
+        return {"statut": "introuvable", "titre_demande": titre}
+    best = contes[0]
+    return {
+        "statut": "trouve",
+        "conte": best,
+        "autres_candidats": contes[1:],
+        "a_lancer": {"outil": "jouer_conte",
+                     "arguments": {"titre": best["titre"], "url": best["pistes"][0], "pistes": best["pistes"]}},
+    }
+
+
 async def on_user_connected(topic: str, payload) -> None:
     if not isinstance(payload, dict):
         return
@@ -273,7 +325,27 @@ async def on_user_connected(topic: str, payload) -> None:
             },
         ],
     }])
-    logger.info(f"[{username}/{session_id}] Topic contes/bookmark déclaré")
+    ecouter_topic = f"users/{username}/{session_id}/contes/ecouter"
+    ecouter_result_topic = f"users/{username}/{session_id}/contes/ecouter_result"
+    await nexus.publish(agent_topics_topic, [{
+        "agent": "contes-ecouter",
+        "topics": [
+            {
+                "topic": ecouter_topic,
+                "description": _ECOUTER_DESCRIPTION,
+                "access": "write",
+                "response_topic": ecouter_result_topic,
+                "format": _ECOUTER_FORMAT,
+            },
+            {
+                "topic": ecouter_result_topic,
+                "description": "Le conte lancé (titre, pistes), d'autres candidats, ou statut introuvable.",
+                "access": "read",
+                "format": {"statut": "str"},
+            },
+        ],
+    }])
+    logger.info(f"[{username}/{session_id}] Topics contes/bookmark et contes/ecouter déclarés")
 
     if session_id in _subscribed_sessions:
         return
@@ -298,7 +370,19 @@ async def on_user_connected(topic: str, payload) -> None:
             logger.error(f"[{username}] on_bookmark_request a échoué: {e}")
             await nexus.publish(reply_to, {"error": f"internal error: {e}"})
 
+    async def on_ecouter_request(t: str, p) -> None:
+        reply_to = p.get("reply_to", ecouter_result_topic) if isinstance(p, dict) else ecouter_result_topic
+        try:
+            logger.info(f"[{username}] Requête écouter: {p}")
+            result = await ecouter_conte(p if isinstance(p, dict) else {})
+            await nexus.publish(reply_to, result)
+        except Exception as e:
+            # Même raison que pour on_bookmark_request : une exception avalée laisserait l'appelant attendre.
+            logger.error(f"[{username}] on_ecouter_request a échoué: {e}")
+            await nexus.publish(reply_to, {"erreur": f"internal error: {e}"})
+
     nexus.subscribe(request_topic, on_bookmark_request)
+    nexus.subscribe(ecouter_topic, on_ecouter_request)
     nexus.start_listening()
     logger.info(f"[{username}/{session_id}] Abonné à {request_topic}")
 
