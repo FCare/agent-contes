@@ -15,6 +15,7 @@ from nexus_client import NexusClient
 
 import contes_tools
 import db
+import llm
 import playlist
 import wiki_api
 from reference import build_wiki as build_wiki_stage
@@ -233,33 +234,79 @@ _ECOUTER_DESCRIPTION = (
     "(ou son sujet) et le lance aussitôt sur l'appareil de l'utilisateur (champ "
     "lancement du résultat : n'appelle pas jouer_conte pour ce conte-là, il joue déjà). "
     "Renvoie aussi d'autres candidats avec leur id : si le conte lancé n'est pas celui "
-    "demandé, lance le bon avec jouer_conte et son id. Champ : titre (requis)."
+    "demandé, lance le bon avec jouer_conte et son id. Champ : titre (requis) : le titre ou "
+    "le sujet du conte voulu ; si l'utilisateur ne dit pas lequel (« relance le conte »), "
+    "reprends le titre du conte dont vous parliez, ou demande-lui lequel, plutôt que "
+    "d'appeler l'outil sans titre."
 )
 _ECOUTER_FORMAT = {"titre": "requis"}
 ECOUTER_CANDIDATS = 3
+ECOUTER_RECHERCHE = 30         # candidats cherchés : ceux dont un fichier manque sur disque sont écartés
+ECOUTER_CHOIX = 15             # candidats jouables montrés au LLM qui choisit celui demandé
+
+# Un titre dit de mémoire (« la sorcière au balai ») ne sort pas en tête de la recherche
+# (« La Sorcière du placard aux balais » 11e) : un LLM choisit parmi les candidats celui
+# qui correspond à la demande, ou aucun (« relance le conte » sans titre).
+_CHOIX_SYSTEME = (
+    "On te donne une demande d'écoute d'un conte et une liste de contes candidats (id, titre, "
+    "recueil ou auteur, début du résumé). Choisis le conte que la demande désigne : par son "
+    "titre (même approximatif ou dit de mémoire), son recueil ou son sujet. Si aucun candidat "
+    "ne correspond, ou si la demande ne désigne aucun conte précis, réponds id = 0."
+)
+_CHOIX_OUTIL = [{"type": "function", "function": {
+    "name": "choisir_conte",
+    "description": "Le conte désigné par la demande (0 si aucun).",
+    "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+}}]
 
 
 async def ecouter_conte(args: dict) -> dict:
     titre = str(args.get("titre") or args.get("query") or "").strip()
     if not titre:
         return {"erreur": "titre requis"}
-    found = await contes_tools._search_stories(titre, ECOUTER_CANDIDATS, None, None)
-    contes = []
+    found = await contes_tools._search_stories(titre, ECOUTER_RECHERCHE, None, None)
+    jouables, absents = [], 0
     for r in found:
+        if len(jouables) >= ECOUTER_CHOIX:
+            break
         story = await db.get_story(r["story_id"])
         tracks = await db.get_tracks_for_story(r["story_id"]) if story else []
         if not tracks:
             continue
-        contes.append({
+        # Le catalogue garde des histoires dont les fichiers ont quitté la bibliothèque (14 déc. 2026 : 680
+        # pistes sur 1 535) ; /stream y répond 404 et le lecteur s'arrêterait : on ne les propose pas.
+        if not all((CONTES_ROOT / t["file_path"]).is_file() for t in tracks):
+            absents += 1
+            continue
+        jouables.append({
             "id": story["id"],
             "titre": story["title"],
             "narrateur": r.get("narrator"),
             "auteur": r.get("literary_author"),
             "duree_min": round((story.get("total_duration_seconds") or 0) / 60) or None,
             "pistes": len(tracks),
+            "_resume": (story.get("short_summary") or r.get("summary") or "")[:200],
         })
+    choisi = 0
+    if jouables:
+        liste = "\n".join(f"{c['id']} | {c['titre']} | {c['auteur'] or ''} | {c['_resume']}" for c in jouables)
+        try:
+            rep = await llm.call_tool(_CHOIX_SYSTEME, f"Candidats :\n{liste}\n\nDemande : {titre}", _CHOIX_OUTIL,
+                                      max_tokens=32)
+            choisi = int(rep.get("id") or 0)
+        except Exception as e:
+            logger.warning(f"contes_ecouter({titre!r}) : choix LLM impossible ({e}), premier candidat")
+            choisi = jouables[0]["id"]
+    for c in jouables:
+        c.pop("_resume", None)
+    best = next((c for c in jouables if c["id"] == choisi), None)
+    logger.info(f"contes_ecouter({titre!r}) : choisi {choisi} parmi {[c['id'] for c in jouables]}")
+    contes = ([best] + [c for c in jouables if c is not best][:ECOUTER_CANDIDATS - 1]) if best else []
+    if absents:
+        logger.info(f"contes_ecouter({titre!r}) : {absents} candidat(s) écarté(s), fichiers absents du disque")
     if not contes:
-        return {"statut": "introuvable", "titre_demande": titre}
+        # Aucun conte désigné : quelques candidats quand même, pour que l'assistant propose ou demande lequel.
+        return {"statut": "introuvable", "titre_demande": titre, "candidats": jouables[:ECOUTER_CANDIDATS]}
     best = contes[0]
     return {
         "statut": "trouve",
