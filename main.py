@@ -260,6 +260,20 @@ _CHOIX_OUTIL = [{"type": "function", "function": {
 }}]
 
 
+def _fichiers_presents(tracks: list) -> bool:
+    """Tous les fichiers de ces pistes sont sur disque (appel bloquant : exécuté dans un thread)."""
+    return all((CONTES_ROOT / t["file_path"]).is_file() for t in tracks)
+
+
+def _id_choisi(rep: dict, ids: list[int]) -> int | None:
+    """L'id que le LLM a choisi : 0 (aucun) ou un id de la liste ; None si sa réponse n'en donne pas d'exploitable."""
+    try:
+        choisi = int(rep["id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return choisi if choisi == 0 or choisi in ids else None
+
+
 async def ecouter_conte(args: dict) -> dict:
     titre = str(args.get("titre") or args.get("query") or "").strip()
     if not titre:
@@ -275,7 +289,7 @@ async def ecouter_conte(args: dict) -> dict:
             continue
         # Le catalogue garde des histoires dont les fichiers ont quitté la bibliothèque (14 déc. 2026 : 680
         # pistes sur 1 535) ; /stream y répond 404 et le lecteur s'arrêterait : on ne les propose pas.
-        if not all((CONTES_ROOT / t["file_path"]).is_file() for t in tracks):
+        if not await asyncio.to_thread(_fichiers_presents, tracks):
             absents += 1
             continue
         jouables.append({
@@ -291,11 +305,17 @@ async def ecouter_conte(args: dict) -> dict:
     if jouables:
         liste = "\n".join(f"{c['id']} | {c['titre']} | {c['auteur'] or ''} | {c['_resume']}" for c in jouables)
         try:
+            # llm.call_tool ne lève pas : une panne, une réponse sans appel d'outil ou un JSON illisible donnent {}.
             rep = await llm.call_tool(_CHOIX_SYSTEME, f"Candidats :\n{liste}\n\nDemande : {titre}", _CHOIX_OUTIL,
                                       max_tokens=32)
-            choisi = int(rep.get("id") or 0)
         except Exception as e:
-            logger.warning(f"contes_ecouter({titre!r}) : choix LLM impossible ({e}), premier candidat")
+            rep = {}
+            logger.warning(f"contes_ecouter({titre!r}) : appel LLM en erreur ({e})")
+        choisi = _id_choisi(rep, [c["id"] for c in jouables])
+        if choisi is None:
+            # Pas de choix exploitable (thebrain en panne, réponse vide ou id hors liste) : le premier candidat
+            # jouable, le mieux classé par la recherche. Un 0 explicite (« aucun ») reste un choix valide.
+            logger.warning(f"contes_ecouter({titre!r}) : choix LLM inexploitable ({rep!r}), premier candidat")
             choisi = jouables[0]["id"]
     for c in jouables:
         c.pop("_resume", None)
